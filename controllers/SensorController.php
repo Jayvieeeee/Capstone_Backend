@@ -7,8 +7,11 @@ class SensorController
 {
     private $db;
     private $table = 'sensor_readings';
-    private const SENSOR_IDS = ['dht22', 'light_meter', 'soil_moisture', 'soil_ph'];
+    // WATER LEVEL: 'ultrasonic' added (the sketch sends it in sensor_states).
+    private const SENSOR_IDS = ['dht22', 'light_meter', 'soil_moisture', 'soil_ph', 'ultrasonic'];
     private const SENSOR_STALE_SECONDS = 120;
+    // WATER LEVEL: statuses sent by the ESP32.
+    private const WATER_STATUSES = ['EMPTY', 'LOW', 'NORMAL', 'FULL'];
 
     private const SENSOR_THRESHOLDS = [
         'soil_moisture' => [
@@ -99,6 +102,42 @@ class SensorController
             ], 400);
         }
 
+        // WATER LEVEL: optional, so older firmware without the water sensor still works.
+        $waterPercent = null;
+        $waterStatus = null;
+        if (
+            array_key_exists('water_level_percent', $data) ||
+            array_key_exists('water_level_status', $data)
+        ) {
+            if (
+                !array_key_exists('water_level_percent', $data) ||
+                !is_numeric($data['water_level_percent'])
+            ) {
+                $this->respond([
+                    'success' => false,
+                    'message' => 'Missing or invalid field: water_level_percent'
+                ], 400);
+            }
+
+            $waterPercent = (float) $data['water_level_percent'];
+            $rawWaterStatus = $data['water_level_status'] ?? '';
+            $waterStatus = is_string($rawWaterStatus) ? strtoupper(trim($rawWaterStatus)) : '';
+
+            if ($waterPercent < 0 || $waterPercent > 100) {
+                $this->respond([
+                    'success' => false,
+                    'message' => 'water_level_percent must be between 0 and 100.'
+                ], 400);
+            }
+
+            if (!in_array($waterStatus, self::WATER_STATUSES, true)) {
+                $this->respond([
+                    'success' => false,
+                    'message' => 'water_level_status must be EMPTY, LOW, NORMAL or FULL.'
+                ], 400);
+            }
+        }
+
         try {
             $sensorStates = $this->validatedSensorStates(
                 $data['sensor_states'] ?? null
@@ -110,6 +149,12 @@ class SensorController
             ], 400);
         }
 
+        // WATER LEVEL: a value from a sensor reporting "Not working" is stale, so it is not stored.
+        if (($sensorStates['ultrasonic'] ?? 'Online') !== 'Online') {
+            $waterPercent = null;
+            $waterStatus = null;
+        }
+
         try {
             PumpAutomation::ensureReady($this->db);
             SensorAutomation::ensureReady($this->db);
@@ -117,10 +162,12 @@ class SensorController
             $this->db->beginTransaction();
             $sql = "INSERT INTO {$this->table}
                     (temperature, humidity, soil_moisture,
-                     soil_ph, light_intensity)
+                     soil_ph, light_intensity,
+                     water_level_percent, water_level_status)
                     VALUES
                     (:temperature, :humidity, :soil_moisture,
-                     :soil_ph, :light_intensity)";
+                     :soil_ph, :light_intensity,
+                     :water_level_percent, :water_level_status)";
 
             $stmt = $this->db->prepare($sql);
             $stmt->execute([
@@ -128,14 +175,21 @@ class SensorController
                 ':humidity' => $humidity,
                 ':soil_moisture' => $soilMoisture,
                 ':soil_ph' => $soilPh,
-                ':light_intensity' => $lightIntensity
+                ':light_intensity' => $lightIntensity,
+                ':water_level_percent' => $waterPercent,
+                ':water_level_status' => $waterStatus
             ]);
             $this->saveSensorStates($sensorStates);
+
+            // WATER LEVEL: safety first, even when soil automation is paused.
+            PumpAutomation::applyWaterSafety($this->db, $waterStatus);
+
             if (SensorAutomation::isEnabled($this->db, 'soil_moisture')) {
                 PumpAutomation::applyReading(
                     $this->db,
                     $soilMoisture,
-                    $sensorStates['soil_moisture'] === 'Online'
+                    $sensorStates['soil_moisture'] === 'Online',
+                    $waterStatus
                 );
             }
             if (SensorAutomation::isEnabled($this->db, 'light_intensity')) {
@@ -325,6 +379,9 @@ class SensorController
                 }
             }
 
+            // WATER LEVEL: the total follows the metrics actually returned (5, or 6 with a water reading).
+            $totalCount = $metrics ? count($metrics) : count(self::SENSOR_THRESHOLDS);
+
             $alerts = $this->buildAlerts($reading, $metrics, $deviceRows, $lastSeen, $online);
             $this->respond([
                 'success' => true,
@@ -333,7 +390,7 @@ class SensorController
                     'metrics' => $metrics,
                     'summary' => [
                         'optimal_count' => $optimalCount,
-                        'total_count' => count(self::SENSOR_THRESHOLDS)
+                        'total_count' => $totalCount
                     ],
                     'alerts' => $alerts,
                     'device' => [
@@ -376,7 +433,8 @@ class SensorController
 
         try {
             $sql = "SELECT reading_id, timestamp, temperature, humidity,
-                           soil_moisture, soil_ph, light_intensity
+                           soil_moisture, soil_ph, light_intensity,
+                           water_level_percent, water_level_status
                     FROM {$this->table}
                     WHERE timestamp >= DATE_SUB(CURRENT_TIMESTAMP, INTERVAL {$days} DAY)
                     ORDER BY timestamp DESC, reading_id DESC
@@ -425,7 +483,8 @@ class SensorController
                            AVG(humidity) AS humidity,
                            AVG(soil_moisture) AS soil_moisture,
                            AVG(soil_ph) AS soil_ph,
-                           AVG(light_intensity) AS light_intensity
+                           AVG(light_intensity) AS light_intensity,
+                           AVG(water_level_percent) AS water_level_percent
                     FROM {$this->table}
                     WHERE timestamp >= DATE_SUB(CURRENT_TIMESTAMP, INTERVAL {$days} DAY)
                     GROUP BY DATE(timestamp)
@@ -445,6 +504,10 @@ class SensorController
                         ] as $field) {
                             $row[$field] = (float) $row[$field];
                         }
+                        // WATER LEVEL: stays null for days without a water reading.
+                        $row['water_level_percent'] = $row['water_level_percent'] === null
+                            ? null
+                            : (float) $row['water_level_percent'];
                         return $row;
                     }, $rows)
                 ]
@@ -467,7 +530,8 @@ class SensorController
     {
         $stmt = $this->db->prepare(
             "SELECT reading_id, timestamp, temperature, humidity,
-                    soil_moisture, soil_ph, light_intensity
+                    soil_moisture, soil_ph, light_intensity,
+                    water_level_percent, water_level_status
              FROM {$this->table}
              ORDER BY timestamp DESC, reading_id DESC
              LIMIT :limit"
@@ -488,7 +552,8 @@ class SensorController
     {
         $stmt = $this->db->query(
             "SELECT reading_id, timestamp, temperature, humidity,
-                    soil_moisture, soil_ph, light_intensity
+                    soil_moisture, soil_ph, light_intensity,
+                    water_level_percent, water_level_status
              FROM {$this->table}
              ORDER BY timestamp DESC, reading_id DESC
              LIMIT 1"
@@ -511,6 +576,15 @@ class SensorController
                 ? (int) $reading[$field]
                 : (float) $reading[$field];
         }
+
+        // WATER LEVEL: both stay null when there is no usable water reading.
+        $reading['water_level_percent'] = isset($reading['water_level_percent'])
+            ? (float) $reading['water_level_percent']
+            : null;
+        $reading['water_level_status'] = isset($reading['water_level_status']) && $reading['water_level_status'] !== ''
+            ? strtoupper((string) $reading['water_level_status'])
+            : null;
+
         return $reading;
     }
 
@@ -555,7 +629,32 @@ class SensorController
             ];
         }
 
+        // WATER LEVEL: only added when the latest reading has a usable water value.
+        if ($reading['water_level_percent'] !== null && $reading['water_level_status'] !== null) {
+            $metrics[] = [
+                'id' => 'water-level',
+                'field' => 'water_level_percent',
+                'label' => 'Water level',
+                'value' => $reading['water_level_percent'],
+                'unit' => '%',
+                'status' => $this->waterMetricStatus($reading['water_level_status']),
+                'water_status' => $reading['water_level_status']
+            ];
+        }
+
         return $metrics;
+    }
+
+    // WATER LEVEL: maps the ESP32 status to the app's status names.
+    private function waterMetricStatus(string $waterStatus): string
+    {
+        if ($waterStatus === 'EMPTY') {
+            return 'required';
+        }
+        if ($waterStatus === 'LOW') {
+            return 'attention';
+        }
+        return 'optimal'; // NORMAL or FULL
     }
 
     private function fetchSupportedDeviceStates(): array
@@ -659,6 +758,11 @@ class SensorController
                 continue;
             }
 
+            // WATER LEVEL: it has no numeric thresholds and gets its own alert below.
+            if (!isset(self::SENSOR_THRESHOLDS[$metric['field']])) {
+                continue;
+            }
+
             $threshold = self::SENSOR_THRESHOLDS[$metric['field']];
             $alerts[] = [
                 'id' => 'sensor-' . $metric['id'],
@@ -671,6 +775,27 @@ class SensorController
                     $threshold['description']
                 ),
                 'severity' => $metric['status'] === 'required' ? 'danger' : 'attention',
+                'time_ago' => $this->timeAgo($reading['timestamp'])
+            ];
+        }
+
+        // WATER LEVEL: low and empty tank alerts.
+        $waterStatus = $reading['water_level_status'] ?? null;
+        if ($waterStatus === 'EMPTY') {
+            $alerts[] = [
+                'id' => 'sensor-water-level',
+                'message' => 'The water tank is empty. Refill it so the pump can run.',
+                'severity' => 'danger',
+                'time_ago' => $this->timeAgo($reading['timestamp'])
+            ];
+        } elseif ($waterStatus === 'LOW') {
+            $alerts[] = [
+                'id' => 'sensor-water-level',
+                'message' => sprintf(
+                    'The water tank is low (%.0f%%). Refill soon so the pump can keep running.',
+                    (float) ($reading['water_level_percent'] ?? 0)
+                ),
+                'severity' => 'attention',
                 'time_ago' => $this->timeAgo($reading['timestamp'])
             ];
         }

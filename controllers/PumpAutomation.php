@@ -33,8 +33,13 @@ class PumpAutomation
         );
     }
 
-    public static function applyReading(PDO $db, float $soilMoisture, bool $sensorOnline): void
-    {
+    // WATER LEVEL: new optional $waterStatus (EMPTY, LOW, NORMAL, FULL, or null when unknown).
+    public static function applyReading(
+        PDO $db,
+        float $soilMoisture,
+        bool $sensorOnline,
+        ?string $waterStatus = null
+    ): void {
         $state = $db->query(
             'SELECT timeout_lockout, pump_started_at, cooldown_until
              FROM pump_automation_state
@@ -110,10 +115,34 @@ class PumpAutomation
             return;
         }
 
-        if ($soilMoisture < self::START_BELOW && !$lockout) {
+        // WATER LEVEL: never start the pump when the tank is empty.
+        if ($soilMoisture < self::START_BELOW && !$lockout && $waterStatus !== 'EMPTY') {
             self::setPumpDesiredState($db, 'ON');
             self::setAutomationState($db, false, 'CURRENT_TIMESTAMP');
         }
+    }
+
+    // WATER LEVEL: new. Runs on every sensor upload, even when soil automation is paused.
+    // An empty tank turns the pump off and resets its run timer. Lockout and cooldown are left alone.
+    public static function applyWaterSafety(PDO $db, ?string $waterStatus): void
+    {
+        if ($waterStatus !== 'EMPTY') {
+            return;
+        }
+
+        $desired = $db->query(
+            "SELECT desired_state FROM device_states WHERE device_name = 'pump' FOR UPDATE"
+        )->fetchColumn();
+
+        if ($desired === 'ON') {
+            self::setPumpDesiredState($db, 'OFF');
+        }
+
+        $db->exec(
+            'UPDATE pump_automation_state
+             SET pump_started_at = NULL
+             WHERE id = 1'
+        );
     }
 
     public static function applyLightReading(PDO $db, float $lightIntensity, bool $sensorOnline): void
