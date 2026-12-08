@@ -1,12 +1,14 @@
 <?php
 
+require_once __DIR__ . '/config/bootstrap.php';
+
 // Never print PHP warnings into API responses: a stray notice before the JSON breaks the app.
 // Errors are still written to C:\xampp\apache\logs\error.log
-ini_set('display_errors', '0');
-ini_set('log_errors', '1');
+ini_set('display_errors', appEnv('APP_DISPLAY_ERRORS', 'false') === 'true' ? '1' : '0');
+ini_set('log_errors', appEnv('APP_LOG_ERRORS', 'true') === 'true' ? '1' : '0');
 error_reporting(E_ALL);
 
-date_default_timezone_set('Asia/Manila'); // so message timestamps show local time
+date_default_timezone_set(appEnv('APP_TIMEZONE', 'Asia/Manila'));
 
 header('Access-Control-Allow-Origin: *');
 header('Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS');

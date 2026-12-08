@@ -2,6 +2,7 @@
 
 require_once __DIR__ . '/../models/ChatLog.php';
 require_once __DIR__ . '/SensorController.php';
+require_once __DIR__ . '/DeviceController.php';
 require_once __DIR__ . '/../utils/Response.php';
 
 class ChatController {
@@ -37,6 +38,39 @@ class ChatController {
         }
         $aiResult = $this->callAiService($payload);
         $reply = $this->parseAiReply($aiResult);
+        if (($aiResult['execute_device_command'] ?? false) === true) {
+            $command = $aiResult['device_command'] ?? null;
+            if (
+                !is_array($command) ||
+                !in_array($command['device'] ?? null, ['light', 'pump'], true) ||
+                !in_array($command['action'] ?? null, ['ON', 'OFF'], true)
+            ) {
+                error_log('AI service returned an invalid confirmed device command.');
+                Response::error('The AI service returned an invalid device command.', 502);
+            }
+
+            try {
+                $deviceResult = applyDeviceState(
+                    $this->db,
+                    $command['device'],
+                    $command['action']
+                );
+            } catch (PDOException $e) {
+                error_log('AI device command update failed: ' . $e->getMessage());
+                Response::error('Unable to save the device command.', 500);
+            }
+
+            if ($deviceResult['status'] !== 200) {
+                Response::error(
+                    $deviceResult['body']['message'],
+                    $deviceResult['status']
+                );
+            }
+
+            $deviceLabel = $command['device'] === 'light' ? 'light' : 'pump';
+            $actionLabel = $command['action'] === 'ON' ? 'on' : 'off';
+            $reply = "The {$deviceLabel} command was sent to turn it {$actionLabel}.";
+        }
 
         $chatId = null;
         try {
@@ -136,6 +170,7 @@ class ChatController {
             'sensor_data' => $sensorData,
             'sensor_records' => $sensorRecords,
             'sensor_records_total' => $sensorController->countForAssistant(),
+            'defer_device_execution' => true,
         ];
     }
 
@@ -169,10 +204,14 @@ class ChatController {
 
     private function callAiService(array $payload) {
         $ch = curl_init($this->config['url']);
+        $headers = ['Content-Type: application/json', 'Accept: application/json'];
+        if ($this->config['api_key'] !== '') {
+            $headers[] = 'Authorization: Bearer ' . $this->config['api_key'];
+        }
         curl_setopt_array($ch, [
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_POST => true,
-            CURLOPT_HTTPHEADER => ['Content-Type: application/json', 'Accept: application/json'],
+            CURLOPT_HTTPHEADER => $headers,
             CURLOPT_POSTFIELDS => json_encode($payload),
             CURLOPT_CONNECTTIMEOUT => $this->config['connect_timeout'],
             CURLOPT_TIMEOUT => $this->config['timeout'],

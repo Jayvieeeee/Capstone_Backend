@@ -38,42 +38,7 @@ function setDeviceState(PDO $db, array $input): void
     }
 
     try {
-        if ($device === 'pump') {
-            PumpAutomation::ensureReady($db);
-            if ($action === 'ON' && PumpAutomation::isTimedOut($db)) {
-                deviceJsonResponse(409, [
-                    'success' => false,
-                    'message' => 'The pump timed out and is locked off until soil moisture reaches the optimal range (40%).'
-                ]);
-                return;
-            }
-        }
-
-        $sql = "UPDATE device_states
-                SET desired_state = ?
-                WHERE device_name = ?";
-        $stmt = $db->prepare($sql);
-        $stmt->execute([$action, $device]);
-
-        if ($stmt->rowCount() === 0) {
-            $check = $db->prepare(
-                "SELECT device_name
-                 FROM device_states
-                 WHERE device_name = ?"
-            );
-            $check->execute([$device]);
-            if (!$check->fetch(PDO::FETCH_ASSOC)) {
-                deviceJsonResponse(404, [
-                    'success' => false,
-                    'message' => 'Device not found.'
-                ]);
-                return;
-            }
-        }
-
-        if ($device === 'pump') {
-            PumpAutomation::recordManualCommand($db, $action);
-        }
+        $result = applyDeviceState($db, $device, $action);
     } catch (PDOException $e) {
         error_log('Device command update failed: ' . $e->getMessage());
         deviceJsonResponse(500, [
@@ -83,12 +48,62 @@ function setDeviceState(PDO $db, array $input): void
         return;
     }
 
-    deviceJsonResponse(200, [
-        'success' => true,
-        'message' => 'Device command saved.',
-        'device' => $device,
-        'desired_state' => $action
-    ]);
+    deviceJsonResponse($result['status'], $result['body']);
+}
+
+function applyDeviceState(PDO $db, string $device, string $action): array
+{
+    if ($device === 'pump') {
+        PumpAutomation::ensureReady($db);
+        if ($action === 'ON' && PumpAutomation::isTimedOut($db)) {
+            return [
+                'status' => 409,
+                'body' => [
+                    'success' => false,
+                    'message' => 'The pump timed out and is locked off until soil moisture reaches the optimal range (40%).'
+                ]
+            ];
+        }
+    }
+
+    $stmt = $db->prepare(
+        'UPDATE device_states
+         SET desired_state = ?
+         WHERE device_name = ?'
+    );
+    $stmt->execute([$action, $device]);
+
+    if ($stmt->rowCount() === 0) {
+        $check = $db->prepare(
+            'SELECT device_name
+             FROM device_states
+             WHERE device_name = ?'
+        );
+        $check->execute([$device]);
+        if (!$check->fetch(PDO::FETCH_ASSOC)) {
+            return [
+                'status' => 404,
+                'body' => [
+                    'success' => false,
+                    'message' => 'Device not found.'
+                ]
+            ];
+        }
+    }
+
+    if ($device === 'pump') {
+        PumpAutomation::recordManualCommand($db, $action);
+    }
+
+    return [
+        'status' => 200,
+        'body' => [
+            'success' => true,
+            'message' => 'Device command saved.',
+            'device' => $device,
+            'desired_state' => $action
+        ]
+    ];
 }
 
 function getDeviceStates(PDO $db): void

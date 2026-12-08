@@ -24,7 +24,7 @@ class Mailer {
                 ? PHPMailer::ENCRYPTION_SMTPS
                 : PHPMailer::ENCRYPTION_STARTTLS;
             $mail->Port = (int) $config['port'];
-            $mail->Timeout = 10;
+            $mail->Timeout = $config['timeout'];
             $mail->CharSet = 'UTF-8';
 
             $mail->setFrom($config['from_email'], $config['from_name']);
