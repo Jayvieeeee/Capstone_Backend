@@ -4,6 +4,7 @@ require_once __DIR__ . '/../models/user.php';
 require_once __DIR__ . '/../models/PasswordReset.php';
 require_once __DIR__ . '/../utils/Response.php';
 require_once __DIR__ . '/../utils/Mailer.php';
+require_once __DIR__ . '/../utils/Token.php';
 
 class AuthController {
     private $db;
@@ -38,8 +39,7 @@ class AuthController {
             Response::error('Invalid credentials.', 401);
         }
 
-        // TODO: replace with a real JWT later; this is a placeholder token
-        $token = bin2hex(random_bytes(32));
+        $token = Token::issue($this->db, (int) $user['user_id']);
 
         Response::success([
             'token' => $token,

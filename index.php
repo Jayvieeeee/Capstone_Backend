@@ -25,7 +25,7 @@ require_once __DIR__ . '/routes/auth.php';
 require_once __DIR__ . '/routes/chat.php';  
 require_once __DIR__ . '/routes/sensor.php';
 require_once __DIR__ . '/routes/device.php';
-
+require_once __DIR__ . '/routes/prototype.php';
 
 $database = new Database();
 $db = $database->connect();
